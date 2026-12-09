@@ -37,7 +37,7 @@ jobs:
   release:
     uses: tatari-tv/github-actions-public/.github/workflows/rust-cli-release.yml@v2.4.2
     with:
-      rust-version: "1.99.1"
+      rust-version: "1.100.1"
 
   docker:
     needs: release
