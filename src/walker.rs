@@ -410,17 +410,19 @@ fn tracked_ignored(root: &Path) -> Result<Option<Vec<PathBuf>>> {
     Ok(Some(paths))
 }
 
-#[cfg(unix)]
+// One function with the platform split inside it: a whole `cfg(not(unix))`
+// function is a mutant no Linux test run can kill.
 fn path_from_bytes(raw: &[u8]) -> Result<PathBuf> {
-    use std::os::unix::ffi::OsStrExt;
-    Ok(PathBuf::from(std::ffi::OsStr::from_bytes(raw)))
-}
-
-#[cfg(not(unix))]
-fn path_from_bytes(raw: &[u8]) -> Result<PathBuf> {
-    String::from_utf8(raw.to_vec())
+    #[cfg(unix)]
+    let path = {
+        use std::os::unix::ffi::OsStrExt;
+        PathBuf::from(std::ffi::OsStr::from_bytes(raw))
+    };
+    #[cfg(not(unix))]
+    let path = String::from_utf8(raw.to_vec())
         .map(PathBuf::from)
-        .map_err(|e| eyre!("git listed a non-UTF-8 path: {}", e))
+        .map_err(|e| eyre!("git listed a non-UTF-8 path: {}", e))?;
+    Ok(path)
 }
 
 #[cfg(test)]
@@ -723,6 +725,77 @@ mod tests {
         let (names, errors) = walk(root, true);
         assert_eq!(names, vec![".gitignore", "gen/keep.txt"]);
         assert_eq!(errors, 0);
+    }
+
+    /// A repo whose index git cannot read: `git ls-files` exits 128.
+    fn corrupt_index_repo() -> TempDir {
+        let repo = git_repo();
+        write(repo.path(), "keep.txt", "content");
+        fs::write(repo.path().join(".git/index"), "garbage").unwrap();
+        repo
+    }
+
+    #[test]
+    fn failed_git_ls_files_counts_one_error() {
+        let repo = corrupt_index_repo();
+        let (names, errors) = walk(repo.path(), true);
+        assert_eq!(names, vec!["keep.txt"]);
+        assert_eq!(errors, 1, "a failed git ls-files inside a work tree fails closed");
+    }
+
+    #[test]
+    fn no_gitignore_never_runs_git() {
+        let repo = corrupt_index_repo();
+        let (names, errors) = walk(repo.path(), false);
+        assert_eq!(names, vec!["keep.txt"]);
+        assert_eq!(errors, 0, "--no-gitignore scans as v0.2.0 did, without asking git");
+    }
+
+    #[test]
+    fn non_recursive_adds_back_only_top_level_tracked_files() {
+        let repo = git_repo();
+        let root = repo.path();
+        write(root, "top.txt", "content");
+        write(root, "sub/deep.txt", "content");
+        git(root, &["add", "top.txt", "sub/deep.txt"]);
+        git(root, &["commit", "-q", "-m", "track both"]);
+        write(root, ".gitignore", "top.txt\ndeep.txt\n");
+
+        let walker = FileWalker::new(create_test_config(), Arc::new(RealFs));
+        let (files, errors) = walker.collect_files_counted(root, false).unwrap();
+        assert_eq!(relative_names(root, &files), vec![".gitignore", "top.txt"]);
+        assert_eq!(errors, 0);
+    }
+
+    #[test]
+    fn excluded_file_pattern_drops_the_file() {
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path();
+        write(root, "keep.txt", "content");
+        write(root, "Cargo.lock", "content");
+
+        let (names, errors) = walk(root, false);
+        assert_eq!(names, vec!["keep.txt"], "*.lock is in the default exclude-files");
+        assert_eq!(errors, 0);
+    }
+
+    #[test]
+    fn tracked_path_outside_the_root_counts_one_error() {
+        let temp_dir = TempDir::new().unwrap();
+        let other = TempDir::new().unwrap();
+        let walker = FileWalker::new(create_test_config(), Arc::new(RealFs));
+        let mut seen = HashSet::new();
+        let mut files = Vec::new();
+        let mut errors = 0;
+        walker.consider_tracked(
+            temp_dir.path(),
+            &other.path().join("x.txt"),
+            &mut seen,
+            &mut files,
+            &mut errors,
+        );
+        assert!(files.is_empty());
+        assert_eq!(errors, 1);
     }
 
     #[test]
