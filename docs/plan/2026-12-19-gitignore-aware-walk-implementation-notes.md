@@ -268,3 +268,17 @@ Phase 3's method unchanged (same script, new output dir), new = this build: 124 
 
 ### Open questions
 - The Dockerfile change is unbuilt here; the release pipeline's image build is its first check.
+
+## Orchestrator verification after the round 2 fixes
+
+### Design decisions
+- Broken nested `.git` (empty `.git` dir, dead worktree pointer) counts one walk error, same as a broken `.git` at the root. Consistent with the fail-closed rule in Resolved Decisions; the 124-repo differential had none.
+
+### Deviations
+- None.
+
+### Tradeoffs
+- None.
+
+### Open questions
+- None. Dockerfile verified locally on 2026-12-19: binary built inside `rust:1-bookworm` (a host build needs `GLIBC_2.39`; bookworm ships 2.36), image built with `docker buildx build --build-context binaries=<dir>`, then `docker run -v <repo>:/src:ro -w /src <image> -r --check .` exits 0 on `scottidler/rkvr` and on `tatari-tv/pagerduty-cli` (which has tracked-ignored files, so the in-image `git ls-files` add-back ran under `safe.directory '*'` as the non-root `whitespace` user).
