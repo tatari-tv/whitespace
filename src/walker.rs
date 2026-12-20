@@ -666,14 +666,15 @@ mod tests {
         assert_eq!(filename, "test.txt");
     }
 
-    /// Run `git` in `dir` with a fixed identity and no global or system
-    /// config, so the fixture never depends on the developer's git setup.
-    fn git(dir: &Path, args: &[&str]) {
+    /// `git -C dir` with a fixed identity, no global or system config and no
+    /// inherited repository-location variables, so the fixture never depends
+    /// on the developer's git setup or on running inside a git hook.
+    fn git_command(dir: &Path) -> std::process::Command {
         let mut command = std::process::Command::new("git");
         for var in GIT_LOCAL_ENV_VARS {
             command.env_remove(var);
         }
-        let status = command
+        command
             .arg("-C")
             .arg(dir)
             .args([
@@ -683,11 +684,13 @@ mod tests {
                 "user.email=test@example.invalid",
             ])
             .args(["-c", "init.defaultBranch=main", "-c", "commit.gpgsign=false"])
-            .args(args)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .status()
-            .unwrap();
+            .env("GIT_CONFIG_SYSTEM", "/dev/null");
+        command
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let status = git_command(dir).args(args).status().unwrap();
         assert!(status.success(), "git {:?} failed in {}", args, dir.display());
     }
 
@@ -917,21 +920,7 @@ mod tests {
 
     /// `git` that may fail (a conflicted merge exits non-zero).
     fn git_may_fail(dir: &Path, args: &[&str]) {
-        let _ = std::process::Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args([
-                "-c",
-                "user.name=whitespace-test",
-                "-c",
-                "user.email=test@example.invalid",
-            ])
-            .args(["-c", "init.defaultBranch=main", "-c", "commit.gpgsign=false"])
-            .args(args)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .output()
-            .unwrap();
+        let _ = git_command(dir).args(args).output().unwrap();
     }
 
     /// A repo at `dir` tracking `gen/keep.txt`, with `gen/` then ignored.
@@ -1040,9 +1029,7 @@ mod tests {
         write(root, "gen.txt", "c\n");
         git(root, &["commit", "-q", "-a", "-m", "main"]);
         git_may_fail(root, &["merge", "-q", "other"]);
-        let stages = std::process::Command::new("git")
-            .arg("-C")
-            .arg(root)
+        let stages = git_command(root)
             .args(["ls-files", "-s", "--", "gen.txt"])
             .output()
             .unwrap();
