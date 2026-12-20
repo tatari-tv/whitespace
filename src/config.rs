@@ -393,6 +393,9 @@ pub struct RuntimeConfig {
     pub check: bool,
     /// Whether to process recursively
     pub recursive: bool,
+    /// Whether to skip what git ignores inside a git work tree (tracked files
+    /// are always scanned). `false` under `--no-gitignore`.
+    pub gitignore: bool,
     /// Number of threads to use
     pub threads: usize,
     /// File-based configuration (exclude patterns, etc.)
@@ -429,6 +432,7 @@ impl RuntimeConfig {
             dry_run: cli.dry_run || cli.check,
             check: cli.check,
             recursive: cli.recursive,
+            gitignore: !cli.no_gitignore,
             threads,
             file_config,
         })
@@ -445,6 +449,7 @@ mod runtime_config_tests {
             config: None,
             dry_run: false,
             check: false,
+            no_gitignore: false,
             verbose: false,
             recursive: true,
             threads: num_cpus::get(),
@@ -494,6 +499,22 @@ mod runtime_config_tests {
         let plain = RuntimeConfig::from_cli(&default_cli()).unwrap();
         assert!(!plain.check);
         assert!(!plain.dry_run);
+    }
+
+    #[test]
+    fn test_runtime_config_gitignore_on_by_default() {
+        let config = RuntimeConfig::from_cli(&default_cli()).unwrap();
+        assert!(config.gitignore);
+    }
+
+    #[test]
+    fn test_runtime_config_no_gitignore_turns_it_off() {
+        let cli = Cli {
+            no_gitignore: true,
+            ..default_cli()
+        };
+        let config = RuntimeConfig::from_cli(&cli).unwrap();
+        assert!(!config.gitignore);
     }
 
     #[test]

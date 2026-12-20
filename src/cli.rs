@@ -29,6 +29,13 @@ pub struct Cli {
     #[arg(long, help = "Report files with trailing whitespace and exit 1; changes nothing")]
     pub check: bool,
 
+    /// Walk every file, ignoring `.gitignore` and git's other ignore rules.
+    ///
+    /// By default a target inside a git work tree skips what git ignores,
+    /// except tracked files. This restores the plain walk.
+    #[arg(long, help = "Do not skip files git ignores (scan gitignored files too)")]
+    pub no_gitignore: bool,
+
     /// Enable verbose output
     #[arg(short, long, help = "Enable verbose output")]
     pub verbose: bool,

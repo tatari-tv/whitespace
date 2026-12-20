@@ -9,11 +9,16 @@ FROM debian:bookworm-slim
 # TARGETARCH is automatically set by buildx (amd64 or arm64)
 ARG TARGETARCH
 
-# Install minimal runtime dependencies
+# Install minimal runtime dependencies. git: inside a work tree the walk
+# asks `git ls-files` for tracked files the ignore rules hide, and fails
+# closed without it. safe.directory: a mounted repo belongs to another uid,
+# which git otherwise refuses as "dubious ownership".
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
+    git \
     && rm -rf /var/lib/apt/lists/* \
-    && apt-get clean
+    && apt-get clean \
+    && git config --system --add safe.directory '*'
 
 # Create non-root user for security
 RUN useradd --create-home --shell /bin/bash whitespace

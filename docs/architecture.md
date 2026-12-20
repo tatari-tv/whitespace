@@ -26,7 +26,7 @@ The `whitespace` tool is a high-performance CLI application designed to recursiv
 ```
 ┌─────────────────┐    ┌─────────────────┐    ┌─────────────────┐
 │   CLI Parser    │────│  Configuration  │────│   File Walker   │
-│   (clap)        │    │   (serde_yaml)  │    │   (walkdir)     │
+│   (clap)        │    │   (serde_yaml)  │    │   (ignore)      │
 └─────────────────┘    └─────────────────┘    └─────────────────┘
          │                       │                       │
          │                       │                       │
@@ -214,27 +214,40 @@ processing:
 **Purpose**: Efficiently traverse directory trees and collect files for processing.
 
 **Key Components**:
-- Use `walkdir` crate for directory traversal
-- Apply filtering based on configuration
+- Use the `ignore` crate (`WalkBuilder`) for directory traversal
+- Skip what git ignores (`.gitignore`, `.git/info/exclude`, the global excludes file) by default; `--no-gitignore` restores the plain walk
+- Add back every tracked file the walk did not yield (`git ls-files -c --deduplicate`, with git's repository-location env vars removed), so a lint gate never drops a tracked file, whatever the walk's matchers decided. The add-back runs for the root's repo, for every nested repo (a directory holding a `.git` dir or file) the walk crosses into, and for every submodule an index lists
+- An added-back path is skipped if it or any directory between the root and it is a symlink (the fixer never writes through one), and skipped if missing from the work tree (`NotFound`); any other read error counts as a walk error
+- Apply `exclude-paths` / `exclude-files` filtering after git's rules
+- Fail closed: an unparseable ignore file or a failed `git ls-files` counts as a walk error
 - Collect files into processing queue
 - Handle symlinks and permissions gracefully
 
 ```rust
-pub struct FileWalker {
+pub struct FileWalker<F: FileSystem> {
     config: Arc<Config>,
+    fs: Arc<F>,
+    gitignore: bool,
 }
 
-impl FileWalker {
-    pub fn new(config: Arc<Config>) -> Self { /* ... */ }
+impl<F: FileSystem> FileWalker<F> {
+    pub fn new(config: Arc<Config>, fs: Arc<F>) -> Self { /* gitignore: true */ }
 
-    pub fn collect_files(&self, root: &Path) -> Result<Vec<PathBuf>> { /* ... */ }
+    pub fn with_gitignore(self, gitignore: bool) -> Self { /* ... */ }
 
-    fn should_process_file(&self, path: &Path) -> bool { /* ... */ }
+    pub fn collect_files(&self, root: &Path, recursive: bool) -> Result<Vec<PathBuf>> { /* ... */ }
 
-    fn is_excluded_path(&self, path: &Path) -> bool { /* ... */ }
+    /// Files plus the count of entries the walk could not read
+    pub fn collect_files_counted(&self, root: &Path, recursive: bool) -> Result<(Vec<PathBuf>, usize)> { /* ... */ }
+
+    fn should_process_file(&self, path: &Path) -> Option<bool> { /* ... */ }
 
     fn is_excluded_file(&self, path: &Path) -> bool { /* ... */ }
 }
+
+// free functions: `filter_entry` needs a 'static closure
+fn is_excluded_path(exclude_paths: &[String], path: &Path) -> bool { /* ... */ }
+fn tracked_files(root: &Path) -> Result<Option<Vec<PathBuf>>> { /* ... */ }
 ```
 
 ### 4. File Filter Module (`src/filter.rs`)
