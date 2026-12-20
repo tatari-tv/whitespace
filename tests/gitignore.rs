@@ -6,8 +6,31 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
 
+/// `git rev-parse --local-env-vars`: inherited from a hook, any of these
+/// would point a fixture's git, or the binary's, at another repository.
+const GIT_LOCAL_ENV_VARS: &[&str] = &[
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_GRAFT_FILE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_PREFIX",
+    "GIT_SHALLOW_FILE",
+    "GIT_COMMON_DIR",
+];
+
 fn isolated(dir: &Path, home: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_whitespace"));
+    for var in GIT_LOCAL_ENV_VARS {
+        cmd.env_remove(var);
+    }
     cmd.current_dir(dir)
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", home)
@@ -28,7 +51,11 @@ fn run(args: &[&str], dir: &Path) -> Output {
 
 fn git(dir: &Path, args: &[&str]) {
     let home = tempfile::tempdir().unwrap();
-    let out = Command::new("git")
+    let mut cmd = Command::new("git");
+    for var in GIT_LOCAL_ENV_VARS {
+        cmd.env_remove(var);
+    }
+    let out = cmd
         .current_dir(dir)
         .env("HOME", home.path())
         .env("XDG_CONFIG_HOME", home.path())
@@ -209,4 +236,44 @@ fn unsearchable_dir_check_exits_one() {
     assert_eq!(default.status.code(), Some(1), "{default:?}");
     assert!(stderr(&default).contains("1 file(s) failed"), "{default:?}");
     assert_eq!(no_gitignore.status.code(), Some(1), "{no_gitignore:?}");
+}
+
+#[test]
+fn repo_local_excludes_file_keeps_tracked_file_checked() {
+    let repo = repo();
+    write(repo.path(), "keep.txt", "dirty   \n");
+    git(repo.path(), &["add", "keep.txt"]);
+    git(repo.path(), &["commit", "-q", "-m", "keep"]);
+    let empty = repo.path().join(".git/empty-excludes");
+    fs::write(&empty, "").unwrap();
+    git(repo.path(), &["config", "core.excludesFile", empty.to_str().unwrap()]);
+
+    // The global excludes file hides *.txt from the walk; git reads the
+    // repo-local core.excludesFile and does not ignore keep.txt.
+    let home = tempfile::tempdir().unwrap();
+    write(home.path(), "git/ignore", "*.txt\n");
+    let out = isolated(repo.path(), home.path())
+        .args(["-r", "--check"])
+        .arg(repo.path())
+        .output()
+        .expect("run whitespace");
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+}
+
+#[test]
+fn inherited_git_index_file_does_not_hide_tracked_files() {
+    let repo = repo();
+    write(repo.path(), "gen/keep.txt", "dirty   \n");
+    git(repo.path(), &["add", "gen/keep.txt"]);
+    git(repo.path(), &["commit", "-q", "-m", "keep"]);
+    write(repo.path(), ".gitignore", "gen/\n");
+
+    let home = tempfile::tempdir().unwrap();
+    let out = isolated(repo.path(), home.path())
+        .env("GIT_INDEX_FILE", home.path().join("empty-index"))
+        .args(["-r", "--check"])
+        .arg(repo.path())
+        .output()
+        .expect("run whitespace");
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
 }

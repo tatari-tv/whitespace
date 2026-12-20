@@ -3,7 +3,7 @@ use crate::ports::fs::FileSystem;
 use eyre::{Result, eyre};
 use ignore::WalkBuilder;
 use log::{debug, warn};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -64,6 +64,9 @@ impl<F: FileSystem> FileWalker<F> {
         let mut files = Vec::new();
         let mut errors = 0;
         let mut nested_repos = Vec::new();
+        // Every path the walk yielded, eligible or not: the tracked add-back
+        // re-checks only what the walk hid.
+        let mut seen: HashSet<PathBuf> = HashSet::new();
 
         let config = Arc::clone(&self.config);
         let walker = WalkBuilder::new(&walk_root)
@@ -100,6 +103,7 @@ impl<F: FileSystem> FileWalker<F> {
                         debug!("Nested git repository found during walk: {}", path.display());
                         nested_repos.push(path.clone());
                     }
+                    seen.insert(path.clone());
                     self.consider_walked(&path, &mut files, &mut errors);
                 }
                 Err(e) => {
@@ -110,23 +114,33 @@ impl<F: FileSystem> FileWalker<F> {
         }
 
         if self.gitignore && self.fs.is_dir(&walk_root) {
-            let mut seen: HashSet<PathBuf> = files.iter().cloned().collect();
             // The root's own repo (if any) first, then every repository the
-            // walk crossed into: `ignore` applies a nested repo's
-            // `.gitignore`, so only that repo's index can add its tracked
-            // files back.
-            let mut bases = vec![root.to_path_buf()];
+            // walk crossed into, then every submodule an index lists: each
+            // repo's index is the only record of its tracked files, and the
+            // walk's matchers can disagree with git (a repo-local
+            // `core.excludesFile`, a submodule under an ignored path).
+            let mut bases: VecDeque<PathBuf> = VecDeque::from([root.to_path_buf()]);
             bases.extend(nested_repos);
-            for base in &bases {
+            let mut queued: HashSet<PathBuf> = bases.iter().cloned().collect();
+            while let Some(base) = bases.pop_front() {
                 let git_dir = if base.as_path() == root { walk_root.as_path() } else { base.as_path() };
-                match tracked_ignored(git_dir) {
+                match tracked_files(git_dir) {
                     Ok(Some(tracked)) => {
+                        let mut submodules = Vec::new();
                         for rel in tracked {
                             let path = base.join(&rel);
                             if !recursive && path.strip_prefix(root).map_or(true, |r| r.components().count() != 1) {
                                 continue;
                             }
-                            self.consider_tracked(root, &path, &mut seen, &mut files, &mut errors);
+                            self.consider_tracked(root, &path, &mut seen, &mut files, &mut submodules, &mut errors);
+                        }
+                        if recursive {
+                            for submodule in submodules {
+                                if queued.insert(submodule.clone()) {
+                                    debug!("Submodule found in the index: {}", submodule.display());
+                                    bases.push_back(submodule);
+                                }
+                            }
                         }
                     }
                     Ok(None) => debug!("Not inside a git work tree, no tracked add-back: {}", base.display()),
@@ -159,24 +173,38 @@ impl<F: FileSystem> FileWalker<F> {
         self.push_if_eligible(path, files, errors);
     }
 
-    /// The per-path filter for a tracked file git's rules hid. `git` lists
-    /// index paths, not what is on disk, so before the walk's filters:
+    /// The per-path filter for a tracked file the walk did not yield. `git`
+    /// lists index paths, not what is on disk, so before the walk's filters:
     ///
+    /// - a path the walk already yielded, or this pass already took, is
+    ///   skipped (an unmerged index lists a path once per stage, and nested
+    ///   repos can overlap the root's)
+    /// - a path under an `exclude-paths` pattern is skipped before any disk read
     /// - a path through a symlink anywhere below `root` is skipped: v0.2.0
     ///   never follows a symlink, so the fixer must not write through one
     /// - a path missing from the work tree (`NotFound` on any component) is
     ///   skipped: a deleted tracked file was never part of the walk
     /// - any other `symlink_metadata` failure is a walk error
-    /// - a path already collected is skipped (an unmerged index lists a path
-    ///   once per stage, and nested repos can overlap the root's)
+    /// - a directory holding `.git` is a submodule (a gitlink entry), pushed
+    ///   to `submodules` for its own add-back
     fn consider_tracked(
         &self,
         root: &Path,
         path: &Path,
         seen: &mut HashSet<PathBuf>,
         files: &mut Vec<PathBuf>,
+        submodules: &mut Vec<PathBuf>,
         errors: &mut usize,
     ) {
+        if !seen.insert(path.to_path_buf()) {
+            return;
+        }
+
+        if is_excluded_path(&self.config.exclude_paths, path) {
+            debug!("Tracked path excluded by exclude-paths pattern: {}", path.display());
+            return;
+        }
+
         let Ok(below_root) = path.strip_prefix(root) else {
             warn!(
                 "Tracked path outside the walk root {}: {}",
@@ -219,14 +247,13 @@ impl<F: FileSystem> FileWalker<F> {
         }
 
         if leaf.is_none_or(|meta| meta.is_dir) {
+            if self.fs.symlink_metadata(&path.join(".git")).is_ok() {
+                submodules.push(path.to_path_buf());
+            }
             return;
         }
 
-        if !seen.insert(path.to_path_buf()) {
-            return;
-        }
-
-        debug!("Adding back tracked file git's rules ignore: {}", path.display());
+        debug!("Adding back tracked file the walk did not yield: {}", path.display());
         self.push_if_eligible(path, files, errors);
     }
 
@@ -359,13 +386,34 @@ fn is_excluded_path(exclude_paths: &[String], path: &Path) -> bool {
     false
 }
 
-/// Tracked files under `root` that git's ignore rules match, relative to
-/// `root`. The `ignore` crate never reads the index, so without this a tracked
-/// file under an ignored pattern would silently drop out of coverage.
+/// Every variable `git rev-parse --local-env-vars` names. Inherited from a
+/// hook or a wrapper, one of these points `git -C <root>` at another
+/// repository or index, and the listing silently describes the wrong tree.
+const GIT_LOCAL_ENV_VARS: &[&str] = &[
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_GRAFT_FILE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_PREFIX",
+    "GIT_SHALLOW_FILE",
+    "GIT_COMMON_DIR",
+];
+
+/// Every tracked path under `root`, relative to `root`. The `ignore` crate
+/// never reads the index, and its matchers can disagree with git's, so
+/// without this a tracked file could silently drop out of coverage.
 ///
 /// `Ok(None)` when `root` is not inside a git work tree (no `git` call);
 /// `Err` when `git` is missing or fails inside one, so the caller fails closed.
-fn tracked_ignored(root: &Path) -> Result<Option<Vec<PathBuf>>> {
+fn tracked_files(root: &Path) -> Result<Option<Vec<PathBuf>>> {
     let absolute = root
         .canonicalize()
         .map_err(|e| eyre!("could not resolve {}: {}", root.display(), e))?;
@@ -373,20 +421,15 @@ fn tracked_ignored(root: &Path) -> Result<Option<Vec<PathBuf>>> {
         return Ok(None);
     }
 
-    let output = Command::new("git")
+    let mut command = Command::new("git");
+    for var in GIT_LOCAL_ENV_VARS {
+        command.env_remove(var);
+    }
+    let output = command
         .arg("-C")
         .arg(root)
         // `--deduplicate`: an unmerged path is listed once per index stage.
-        .args([
-            "ls-files",
-            "-z",
-            "-c",
-            "-i",
-            "--deduplicate",
-            "--exclude-standard",
-            "--",
-            ".",
-        ])
+        .args(["ls-files", "-z", "-c", "--deduplicate", "--", "."])
         .output()
         .map_err(|e| eyre!("could not run git in {}: {}", root.display(), e))?;
     if !output.status.success() {
@@ -402,11 +445,7 @@ fn tracked_ignored(root: &Path) -> Result<Option<Vec<PathBuf>>> {
     for raw in output.stdout.split(|b| *b == 0).filter(|raw| !raw.is_empty()) {
         paths.push(path_from_bytes(raw)?);
     }
-    debug!(
-        "git lists {} tracked ignored files under {}",
-        paths.len(),
-        root.display()
-    );
+    debug!("git lists {} tracked files under {}", paths.len(), root.display());
     Ok(Some(paths))
 }
 
@@ -630,7 +669,11 @@ mod tests {
     /// Run `git` in `dir` with a fixed identity and no global or system
     /// config, so the fixture never depends on the developer's git setup.
     fn git(dir: &Path, args: &[&str]) {
-        let status = std::process::Command::new("git")
+        let mut command = std::process::Command::new("git");
+        for var in GIT_LOCAL_ENV_VARS {
+            command.env_remove(var);
+        }
+        let status = command
             .arg("-C")
             .arg(dir)
             .args([
@@ -792,6 +835,7 @@ mod tests {
             &other.path().join("x.txt"),
             &mut seen,
             &mut files,
+            &mut Vec::new(),
             &mut errors,
         );
         assert!(files.is_empty());
@@ -958,6 +1002,27 @@ mod tests {
 
         let (names, errors) = walk(outer, true);
         assert_eq!(names, vec!["inner/.gitignore", "inner/gen/keep.txt", "top.txt"]);
+        assert_eq!(errors, 0);
+    }
+
+    #[test]
+    fn submodule_under_ignored_path_adds_back_its_tracked_files() {
+        let repo = git_repo();
+        let outer = repo.path();
+        let inner = outer.join("inner");
+        fs::create_dir_all(&inner).unwrap();
+        git(&inner, &["init", "-q"]);
+        write(&inner, "src.txt", "content");
+        git(&inner, &["add", "src.txt"]);
+        git(&inner, &["commit", "-q", "-m", "inner"]);
+        // A gitlink in the outer index, then the outer repo ignores its path.
+        git(outer, &["add", "inner"]);
+        git(outer, &["commit", "-q", "-m", "gitlink"]);
+        write(outer, ".gitignore", "inner/\n");
+        write(&inner, "untracked.txt", "content");
+
+        let (names, errors) = walk(outer, true);
+        assert_eq!(names, vec![".gitignore", "inner/src.txt"]);
         assert_eq!(errors, 0);
     }
 

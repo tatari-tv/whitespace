@@ -282,3 +282,28 @@ Phase 3's method unchanged (same script, new output dir), new = this build: 124 
 
 ### Open questions
 - None. Dockerfile verified locally on 2026-12-19: binary built inside `rust:1-bookworm` (a host build needs `GLIBC_2.39`; bookworm ships 2.36), image built with `docker buildx build --build-context binaries=<dir>`, then `docker run -v <repo>:/src:ro -w /src <image> -r --check .` exits 0 on `scottidler/rkvr` and on `tatari-tv/pagerduty-cli` (which has tracked-ignored files, so the in-image `git ls-files` add-back ran under `safe.directory '*'` as the non-root `whitespace` user).
+
+## PR review: mutants and CodeRabbit (2026-12-19)
+
+### Design decisions
+- Mutation gaps from the first CI run (7 survivors) closed with tests, commit `c3e83c4`. `path_from_bytes` keeps its platform split inside one function: a whole `cfg(not(unix))` function is a mutant no Linux run can kill.
+- The add-back lists every tracked file (`src/walker.rs:tracked_files`, `ls-files -c --deduplicate`), superseding the `-c -i --exclude-standard` form recorded in Phase 1. The walk's matchers can disagree with git (repo-local `core.excludesFile`, global patterns anchored at the process directory); the index settles it. `consider_tracked` now checks the seen set first, so a file the walk yielded costs one set lookup.
+- The seen set holds every path the walk yielded, eligible or not (`collect_files_counted`), so a filtered file (binary, too large) is not re-filtered, and a failed metadata read is not counted twice.
+- `consider_tracked` skips an `exclude-paths` match before any disk read: an all-tracked listing includes every file under a tracked excluded dir such as `vendor/`.
+- A listed path that is a directory holding `.git` (a gitlink) queues that submodule for its own add-back, on a recursive walk only (`collect_files_counted` worklist, deduplicated by path).
+- `tracked_files` removes every variable `git rev-parse --local-env-vars` names (`GIT_LOCAL_ENV_VARS`) before running git. The unit-test and end-to-end git helpers do the same.
+
+### Deviations
+- Phase 1 specified the `-c -i --exclude-standard` add-back. Replaced as above, and the planning doc's Architecture, Resolved Decisions and Risks are updated to match.
+
+### Tradeoffs
+- An all-tracked listing vs teaching the walk git's exact matcher config: the listing covers every disagreement at once for tracked files, at the cost of listing the whole index per repo. Phase 3 rerun: summed new-binary time 2808 ms vs 5322 ms for v0.2.0 (the earlier run was 2619 vs 4930), so the ratio holds.
+- Untracked files under a mis-anchored global pattern stay a residual: fixing it needs a per-repo global base, which `WalkBuilder` takes only once per walk.
+
+### Open questions
+None.
+
+### Verification
+- Bite checks: restoring `-i --exclude-standard` fails `submodule_under_ignored_path_adds_back_its_tracked_files` and `repo_local_excludes_file_keeps_tracked_file_checked`; removing the env strip fails `inherited_git_index_file_does_not_hide_tracked_files`; removing the submodule queue fails `submodule_under_ignored_path_adds_back_its_tracked_files`.
+- Phase 3 differential rerun on 124 repos: new == expected 124/124, off == old 124/124, totals 30162 old and 13325 new, `git status --porcelain` unchanged in every repo.
+- The add-back worklist is a `VecDeque` drained with `pop_front`, not an index counter: `next += 1` mutated to `next *= 1` hung the test run, and CI's mutants report counts a timeout as a survivor. Mutants on the PR diff after the change: 77 tested, 68 caught, 9 unviable, 0 survived.
