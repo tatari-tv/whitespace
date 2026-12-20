@@ -136,6 +136,77 @@ fn dash_root_is_a_path_not_stdin() {
         .output()
         .expect("run whitespace");
     assert_eq!(out.status.code(), Some(1), "{out:?}");
-    let text = format!("{}{}", stderr(&out), String::from_utf8_lossy(&out.stdout));
-    assert!(text.contains("dirty.txt"), "want dirty.txt named in {text}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.lines().any(|line| line.starts_with("-/dirty.txt")),
+        "want the path in the caller's spelling, -/dirty.txt, in {stdout}"
+    );
+}
+
+#[test]
+fn dash_root_exclude_paths_match_caller_spelling() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "-/private/a.txt", "dirty   \n");
+    write(dir.path(), "-/pub.txt", "clean\n");
+    write(dir.path(), "cfg.yml", "exclude-paths:\n  - \"-/private\"\n");
+    let home = tempfile::tempdir().unwrap();
+    let out = isolated(dir.path(), home.path())
+        .args(["-c", "cfg.yml", "-r", "--check", "-"])
+        .output()
+        .expect("run whitespace");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "-/private is excluded, as in v0.2.0: {out:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn tracked_path_through_symlink_fixer_leaves_outside_file() {
+    let top = tempfile::tempdir().unwrap();
+    let repo = top.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    write(&repo, "gen/keep.txt", "clean\n");
+    git(&repo, &["add", "gen/keep.txt"]);
+    git(&repo, &["commit", "-q", "-m", "track"]);
+    write(&repo, ".gitignore", "gen/\n");
+    fs::remove_dir_all(repo.join("gen")).unwrap();
+    write(top.path(), "outside/keep.txt", "dirty   \n");
+    std::os::unix::fs::symlink("../outside", repo.join("gen")).unwrap();
+
+    let out = run(&["-r"], &repo);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        fs::read(top.path().join("outside/keep.txt")).unwrap(),
+        b"dirty   \n",
+        "the fixer wrote through the gen symlink"
+    );
+}
+
+/// A directory with mode 0400 lists its names but cannot be searched, so its
+/// files' metadata fails. v0.2.0 counts that as a scan failure; so must we,
+/// with or without git rules.
+#[cfg(unix)]
+#[test]
+fn unsearchable_dir_check_exits_one() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "top.txt", "clean\n");
+    write(dir.path(), "sub/f.txt", "dirty   \n");
+    let sub = dir.path().join("sub");
+    fs::set_permissions(&sub, fs::Permissions::from_mode(0o400)).unwrap();
+    if fs::metadata(sub.join("f.txt")).is_ok() {
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o700)).unwrap();
+        eprintln!("skipped: running as root, so mode 0400 does not stop the metadata read this test needs to fail");
+        return;
+    }
+
+    let default = run(&["-r", "--check"], dir.path());
+    let no_gitignore = run(&["-r", "--check", "--no-gitignore"], dir.path());
+    fs::set_permissions(&sub, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(default.status.code(), Some(1), "{default:?}");
+    assert!(stderr(&default).contains("1 file(s) failed"), "{default:?}");
+    assert_eq!(no_gitignore.status.code(), Some(1), "{no_gitignore:?}");
 }

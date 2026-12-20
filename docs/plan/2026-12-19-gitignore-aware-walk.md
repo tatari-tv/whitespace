@@ -70,16 +70,22 @@ Walker settings (`ignore` 0.4.x `WalkBuilder`, source read at 0.4.34):
 
 **Tracked add-back.** The `ignore` crate never reads the git index, so a tracked file matching a `.gitignore` pattern drops out. Measured: `tatari-tv/pagerduty-cli` tracks `.github/workflows/ci.yml` and three more under a `workflows/` pattern (`git ls-files -c -i --exclude-standard` lists all four). Fix, only when the gitignore switch is on:
 
-- Root inside a git work tree (a `.git` dir or file at the root or an ancestor): run `git -C <root> ls-files -z -c -i --exclude-standard -- .`. Paths come back relative to the root.
-- Non-recursive: keep only paths with no `/`.
-- Each path joins the walk results, deduplicated, then the same `exclude-paths` (with ancestors) and `should_process_file` filters.
-- `git` missing, or a non-zero exit, inside a work tree: one walk error. Fail closed: the add-back cannot be skipped silently.
+- Root inside a git work tree (a `.git` dir or file at the root or an ancestor): run `git -C <root> ls-files -z -c -i --deduplicate --exclude-standard -- .`. Paths come back relative to the root. `--deduplicate`: an unmerged path is otherwise listed once per index stage.
+- Nested repos: every directory the recursive walk enters below the root that holds a `.git` dir or file (a child checkout or a submodule) gets the same `ls-files` call, its paths joined to that directory. `ignore` applies the nested repo's `.gitignore`, so only its own index can add its tracked files back. This covers a non-git parent of repos and a repo holding a nested checkout.
+- Non-recursive: keep only paths one component below the root (so nested repos never contribute; their detection runs only on a recursive walk).
+- Each added path, before any other filter, is checked with `symlink_metadata` on every component from the root (exclusive) to the file (inclusive):
+  - any component a symlink: skipped. `git` lists index paths; `root.join(rel)` can pass through a directory since replaced by a symlink, and today's walk never follows one, so the fixer must not write through it
+  - `NotFound` on any component: skipped (a tracked file deleted from the work tree was never part of the walk)
+  - any other error (permission): one walk error
+- Then deduplicated against the walk results and earlier added paths, then the same `exclude-paths` (with ancestors) and `should_process_file` filters.
+- Walk entries keep today's filter chain exactly: directory skip, symlink skip, `should_process_file`. No "missing" skip on the walk side: `Path::exists` is false on a permission error, and an entry whose metadata fails is a walk error, as today.
+- `git` missing, or a non-zero exit, inside a work tree (root or nested): one walk error. Fail closed: the add-back cannot be skipped silently.
 - Not a work tree: no `git` call.
 
 Subset guarantee. Today's walk visits every non-excluded file, so the walk results and the add-back are both subsets of it. Gaps between `ignore` and `walkdir`, each closed:
 
 1. **Root never filtered.** `skip_entry` returns early at depth 0 (`walk.rs`), so `filter_entry` never sees the root. Today `walkdir`'s `filter_entry` prunes an excluded root: probed `whitespace -r --check /var/tmp/ws-probe/build` (dirty file inside) -> exit 0, no output. Fix: check `is_excluded_path` on the root first, return `(vec![], 0)`.
-2. **`-` root.** `ignore` reads a `-` path as stdin (`walk.rs`, `p == Path::new("-")`). Fix: rewrite a root of exactly `-` to `./-` before building the walker.
+2. **`-` root.** `ignore` reads a `-` path as stdin (`walk.rs`, `p == Path::new("-")`). Fix: rewrite a root of exactly `-` to `./-` for the walker only, and strip that `./` back off every walk path before the `exclude-paths` prune, the filters and the results. Exclusions match, and output reads, `-/...` as today.
 3. **Hidden files.** Skipped by default in `ignore`; set `hidden(false)`.
 
 Error handling:
@@ -198,6 +204,7 @@ The closure captures an `Arc<Config>` clone. Match logic unchanged.
 - 2026-12-19, panel round 1: Phase 3 proves the subset with file lists against `git check-ignore`, not exit codes. Exit codes cannot show lost coverage.
 - 2026-12-19, panel round 1: hosted CI pins `whitespace-version: "v0.2.0"` with the lint switch, since the reusable's default `v0.1.6` has no `--check`.
 - 2026-12-19, agent: minor bump, since the default scanned set changes. Version cut at release, not named here.
+- 2026-12-19, panel round 2 (implementation audit, probed against v0.2.0): the add-back rejects a path that is, or passes through, a symlink below the root (the fixer wrote through one); its "missing" skip applies only to added paths and only on `NotFound` from `symlink_metadata`, while walk entries keep today's metadata path (a mode-0400 dir had made `--check` pass); the add-back runs per nested repo the walk enters (child checkouts and submodules lost tracked coverage); the add-back list is deduplicated (`--deduplicate`, plus the seen set) so an unmerged path enters the engine once; the `./-` rewrite is internal to the walker, with exclusions and results in the caller's `-/...` spelling; the Docker image ships `git` with `safe.directory '*'`.
 
 ## Alternatives Considered
 
@@ -263,6 +270,9 @@ The closure captures an `Arc<Config>` clone. Match logic unchanged.
 | A `.jj`-only repo: `ignore` applies git rules but `git ls-files` cannot run | Low | Low | `ignore` treats `.jj` as a repo marker; the add-back runs only on a `.git` marker, so such a repo just skips it; Phase 3 lists any |
 | Hosted CI lint breaks on `--check` | High without the pin | Med | `whitespace-version: "v0.2.0"` in `ci.yml` (Phase 2 criterion); `bump release` refuses to tag until hosted CI is green |
 | Tests pick up the developer's git or whitespace config | Med | Low | env isolation in every `Command`; repo-local fixtures |
+| `ignore` does not read `core.ignoreCase` or a repo-local `core.excludesFile`, so it matches fewer paths than git there | Low | Low | deferred (panel round 2): each gap removes fewer files than git would, never more than today, so the subset holds; Phase 3 found no case on the 124 repos |
+| In-process unit tests in `src/walker.rs` can see the developer's global excludes file | Low | Low | deferred (panel round 2): fixture names avoid common global-exclude entries (`gen/`, not `target/`); the e2e tests isolate `HOME`/`XDG_*`/git config |
+| A tracked path under a directory since replaced by a symlink, or an unmerged index, or a nested repo | Med | High (fixer writes outside the tree; tracked files lost) | per-component symlink check, `--deduplicate` plus dedupe, nested-repo add-back (panel round 2); one test per guard |
 
 ## Open Questions
 
@@ -271,6 +281,7 @@ None.
 ## Review Log
 
 - Round 1 (2026-12-19), synthesis `~/.cache/review-panel/runs/ebd662db/synthesis.md`: 5 must-fix, 4 cheap-win, 3 defer. All must-fix and cheap-win items folded in above. Defers: rollback line added to Rollout; performance now measured in Phase 3, not asserted; Phase 3 write scope stated. Out of scope: the fixer writing when walk errors exist (predates this change, `src/lib.rs` `process_directory`); debug lines for git-pruned paths (`ignore` prunes before `filter_entry`, so no per-path log; optional, no consumer); README and diagram refresh beyond the File Walker section.
+- Round 2 (2026-12-19), implementation audit, synthesis `~/.cache/review-panel/runs/ebd662db/synthesis.md` plus probes (v0.2.0 vs the branch): 3 must-fix (symlinked add-back path, unreadable entries hidden, nested repos), 4 cheap-win (unmerged duplicates, `-` root exclusions, Docker git, `docs/architecture.md` API block), 3 defer. Must-fix and cheap-win fixed with a biting test each; Architecture, Resolved Decisions and Risks updated. Defers: `core.ignoreCase`/repo-local `core.excludesFile` and unit-test global excludes recorded under Risks; the non-recursive walker stays library-only (`--recursive` defaults true, as in v0.2.0).
 
 ## References
 - `docs/handoff/gitignore-aware-walk.md`

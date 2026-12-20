@@ -205,3 +205,66 @@ Each break applied, tests run, file reverted. Commands are `cargo test <args>`.
 
 ### Open questions
 - None.
+
+## Audit round 2 fixes
+Follow-up to Phases 1-2 from the round 2 implementation audit (`~/.cache/review-panel/runs/ebd662db/synthesis.md`, probes in `probes.md` beside it).
+
+### Design decisions
+- The shared `consider` filter is split in two: `src/walker.rs:FileWalker::consider_walked` (walk entries) is v0.2.0's chain exactly, directory skip, symlink skip, `should_process_file`, with no `exists()` skip, so a mode-0400 directory's files count as walk errors again. `FileWalker::consider_tracked` (add-back paths) owns the add-back-only rules. Both end in `push_if_eligible`.
+- Symlink rule: `consider_tracked` walks the components of the added path below the root and calls `symlink_metadata` on each; a symlink anywhere (intermediate directory or leaf) skips the path. The root itself is not checked: a symlinked root is the caller's explicit target, as in v0.2.0 (probe Q2e still passes).
+- Missing rule: in `consider_tracked` only, and only on `io::ErrorKind::NotFound` from that same `symlink_metadata` walk. Any other error is a `warn!` plus one walk error.
+- `FileSystem` port gains `symlink_metadata(&Path) -> io::Result<FsMetadata>` and `FsMetadata` gains `is_symlink` (`src/ports/fs.rs`), so the component walk goes through the port and can be faked; `io::Result` keeps the error kind the NotFound rule needs. `MemFs` maps a miss to `NotFound`.
+- Nested repos: `collect_files_counted` records each walk entry at depth > 0 that is a directory holding a `.git` dir or file (`symlink_metadata(dir/.git)` succeeds), then runs `tracked_ignored` for each after the root's repo, joining paths to that directory. Same `consider_tracked`, same seen set, same fail-closed error. Detection runs only on a recursive walk: non-recursive keeps paths one component below the root, which no nested repo can produce, so a `git` call there would be pure cost.
+- Dedupe twice: `--deduplicate` on the `git ls-files` call, and `seen.insert` in `consider_tracked` (which also dedupes across the root and nested repos).
+- `-` root: `walk_root` (`./-`) goes only to `WalkBuilder` and to `git -C`; `caller_spelling` strips the `./` from every walk path before the `filter_entry` prune, the filters, nested-repo detection and the results. Add-back paths join onto the caller's root, so they are already `-/...`.
+- Dockerfile installs `git` (`--no-install-recommends`) and runs `git config --system --add safe.directory '*'` in the root-run `RUN`, before the `USER whitespace` switch. Not built here: no image build in this environment, so it is UNVERIFIED until the release pipeline builds it.
+- `docs/architecture.md` Rust API block now shows `FileWalker<F: FileSystem>`, `new(config, fs)`, `with_gitignore`, `collect_files(root, recursive)`, `collect_files_counted`, and the free `is_excluded_path` / `tracked_ignored`; the bullets name the nested-repo add-back and the symlink/NotFound rules.
+
+### Deviations
+- An extra test beyond the requested set: `walker::tests::unreadable_tracked_ignored_file_counts_an_error` (tracked-ignored file in a mode-0400 dir) pins the add-back's "any other error counts" branch; without it the NotFound-only rule had no test that bites. Also `deleted_tracked_ignored_file_is_skipped_not_counted`, which pins the Phase 1 deviation that had no test.
+- Fix 4's test bites only when both dedupe layers are removed: removing either alone keeps `unmerged_tracked_ignored_file_is_listed_once` green (by design, each covers the other). Recorded in the bite table.
+- Fix 2's e2e (`unsearchable_dir_check_exits_one`) detects root by trying the metadata read it needs to fail, not by checking the uid: if the read succeeds the test prints its reason and returns. Same for the unit test.
+
+### Tradeoffs
+- A `symlink_metadata` port method vs calling `std::fs::symlink_metadata` directly in the walker: the port keeps the walker testable with a fake (the synthesis asked for a fake whose `exists()` is false), at the cost of one trait method.
+- Nested-repo add-back during the walk vs disclosing nested repos as a known limit: the fix keeps Goal 2 and Alternative 2's "keeps submodule coverage" true as written; cost is one `git` call per nested repo, and the 124-repo corpus has none.
+- A bogus nested `.git` (empty dir, dead worktree pointer) now fails closed as one walk error, the same as a bogus `.git` at the root (P7). Accepted for consistency; not seen in the corpus.
+
+### Bite checks
+Each break applied, tests run, file reverted (scratch script, not committed). Commands are `cargo test <args>`.
+
+| Fix | Break | Command | Result |
+|---|---|---|---|
+| 1 symlink | symlink check on the leaf only (pre-fix behavior) | `--lib tracked_path_through_symlinked_dir_is_skipped` | FAILED |
+| 1 symlink | same | `--test gitignore tracked_path_through_symlink_fixer_leaves_outside_file` | FAILED |
+| 2 walk | `if !self.fs.exists(path) { return; }` restored in `consider_walked` | `--lib unreadable_walk_entry_counts_an_error_even_when_exists_is_false` | FAILED |
+| 2 walk | same | `--test gitignore unsearchable_dir_check_exits_one` | FAILED |
+| 2 add-back | `Err(e) if e.kind() == NotFound` -> `Err(_)` | `--lib unreadable_tracked_ignored_file_counts_an_error` | FAILED |
+| 3 nested | `bases.extend(nested_repos)` removed | `--lib nested_repo_under_non_git_parent_adds_back_its_tracked_files` | FAILED |
+| 3 nested | same | `--lib nested_repo_inside_repo_adds_back_its_tracked_files` | FAILED |
+| 4 dedupe | `--deduplicate` and `seen.insert` both removed | `--lib unmerged_tracked_ignored_file_is_listed_once` | FAILED |
+| 4 dedupe | `--deduplicate` alone removed | same | passed (seen set covers it) |
+| 4 dedupe | `seen.insert` alone removed | same | passed (`--deduplicate` covers it) |
+| 5 `-` root | `caller_spelling` returns the path unchanged | `--test gitignore dash_root_is_a_path_not_stdin` | FAILED |
+| 5 `-` root | same | `--test gitignore dash_root_exclude_paths_match_caller_spelling` | FAILED |
+
+### Probes, v0.2.0 vs this build
+Round 2 probe harness re-run against `target/release/whitespace` (fixtures in scratch, isolated `HOME`/`XDG_*`/git config).
+
+| # | v0.2.0 | before fixes | after fixes |
+|---|---|---|---|
+| P1 symlinked `gen`, `-r --check .` | rc=0 | rc=1 | rc=0 |
+| P1b same, plain `-r .` | (never sees it) | rewrote `../outside/keep.txt` | rc=0, outside bytes still `x \n` |
+| P3 non-git parent root | rc=1, `./child/gen/keep.txt` | rc=0 | rc=1, `./child/gen/keep.txt` |
+| P3b repo with nested checkout | rc=1, `./inner/gen/keep.txt` | rc=0 | rc=1, `./inner/gen/keep.txt` |
+| P4 mode-0400 dir | rc=1, 1 file failed | rc=0 | rc=1, 1 file failed |
+| P4b same, `--no-gitignore` | (flag unknown) | rc=0 | rc=1, 1 file failed |
+| P5 unmerged path | rc=1, 1 file | rc=1, listed 3x | rc=1, `./gen.txt` once |
+| P6 `exclude-paths: ["-/private"]`, root `-` | rc=0 | rc=1 | rc=0; without the config both print `-/private/a.txt` |
+| P2, P7, Q2a-f | | | unchanged from round 1 (intended) |
+
+### Differential re-run
+Phase 3's method unchanged (same script, new output dir), new = this build: 124 repos, new == expected on 124, off == old on 124, 0 mismatches; `git status --porcelain` identical before and after on all 124. Per-repo old/new/expected/off counts are identical to the Phase 3 table (old 30162, new 13325, 52 repos with paths removed; `scottidler/rkvr` 156 -> 21). Submodule paths: none; no `Nested git repository` log line in any repo, so the nested add-back never fired on this corpus. Wall time sum: old 4930 ms, new 2619 ms.
+
+### Open questions
+- The Dockerfile change is unbuilt here; the release pipeline's image build is its first check.

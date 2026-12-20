@@ -56,13 +56,17 @@ impl<F: FileSystem> FileWalker<F> {
         }
 
         // `ignore` reads a bare `-` as stdin; a target named `-` is a path.
-        let root = if root == Path::new("-") { PathBuf::from("./-") } else { root.to_path_buf() };
+        // Only the walker sees `./-`: exclusions match, and results come
+        // back, in the caller's spelling (`-/...`), as v0.2.0 had them.
+        let dash_root = root == Path::new("-");
+        let walk_root = if dash_root { PathBuf::from("./-") } else { root.to_path_buf() };
 
         let mut files = Vec::new();
         let mut errors = 0;
+        let mut nested_repos = Vec::new();
 
         let config = Arc::clone(&self.config);
-        let walker = WalkBuilder::new(&root)
+        let walker = WalkBuilder::new(&walk_root)
             .git_ignore(self.gitignore)
             .git_exclude(self.gitignore)
             .git_global(self.gitignore)
@@ -74,7 +78,7 @@ impl<F: FileSystem> FileWalker<F> {
             .max_depth(if recursive { None } else { Some(1) })
             // Prune excluded paths before descending: an unreadable directory
             // under `node_modules/` is never scanned, so it is not a scan failure.
-            .filter_entry(move |e| !is_excluded_path(&config.exclude_paths, e.path()))
+            .filter_entry(move |e| !is_excluded_path(&config.exclude_paths, &caller_spelling(dash_root, e.path())))
             .build();
 
         for entry in walker {
@@ -86,7 +90,17 @@ impl<F: FileSystem> FileWalker<F> {
                         warn!("Error reading ignore rules during walk: {}", e);
                         errors += 1;
                     }
-                    self.consider(entry.path(), &mut files, &mut errors);
+                    let path = caller_spelling(dash_root, entry.path());
+                    if self.gitignore
+                        && recursive
+                        && entry.depth() > 0
+                        && entry.file_type().is_some_and(|t| t.is_dir())
+                        && self.fs.symlink_metadata(&path.join(".git")).is_ok()
+                    {
+                        debug!("Nested git repository found during walk: {}", path.display());
+                        nested_repos.push(path.clone());
+                    }
+                    self.consider_walked(&path, &mut files, &mut errors);
                 }
                 Err(e) => {
                     warn!("Error accessing path during walk: {}", e);
@@ -95,26 +109,31 @@ impl<F: FileSystem> FileWalker<F> {
             }
         }
 
-        if self.gitignore && self.fs.is_dir(&root) {
-            match tracked_ignored(&root) {
-                Ok(Some(tracked)) => {
-                    let seen: HashSet<PathBuf> = files.iter().cloned().collect();
-                    for rel in tracked {
-                        if !recursive && rel.components().count() != 1 {
-                            continue;
+        if self.gitignore && self.fs.is_dir(&walk_root) {
+            let mut seen: HashSet<PathBuf> = files.iter().cloned().collect();
+            // The root's own repo (if any) first, then every repository the
+            // walk crossed into: `ignore` applies a nested repo's
+            // `.gitignore`, so only that repo's index can add its tracked
+            // files back.
+            let mut bases = vec![root.to_path_buf()];
+            bases.extend(nested_repos);
+            for base in &bases {
+                let git_dir = if base.as_path() == root { walk_root.as_path() } else { base.as_path() };
+                match tracked_ignored(git_dir) {
+                    Ok(Some(tracked)) => {
+                        for rel in tracked {
+                            let path = base.join(&rel);
+                            if !recursive && path.strip_prefix(root).map_or(true, |r| r.components().count() != 1) {
+                                continue;
+                            }
+                            self.consider_tracked(root, &path, &mut seen, &mut files, &mut errors);
                         }
-                        let path = root.join(&rel);
-                        if seen.contains(&path) {
-                            continue;
-                        }
-                        debug!("Adding back tracked file git's rules ignore: {}", path.display());
-                        self.consider(&path, &mut files, &mut errors);
                     }
-                }
-                Ok(None) => debug!("Not inside a git work tree, no tracked add-back: {}", root.display()),
-                Err(e) => {
-                    warn!("Error listing tracked ignored files: {}", e);
-                    errors += 1;
+                    Ok(None) => debug!("Not inside a git work tree, no tracked add-back: {}", base.display()),
+                    Err(e) => {
+                        warn!("Error listing tracked ignored files: {}", e);
+                        errors += 1;
+                    }
                 }
             }
         }
@@ -123,10 +142,11 @@ impl<F: FileSystem> FileWalker<F> {
         Ok((files, errors))
     }
 
-    /// Apply the per-path filter chain shared by the walk and the tracked
-    /// add-back: directories, symlinks and missing paths are skipped, then
-    /// `should_process_file` decides.
-    fn consider(&self, path: &Path, files: &mut Vec<PathBuf>, errors: &mut usize) {
+    /// The per-path filter for a walk entry, exactly as v0.2.0 ran it:
+    /// directories and symlinks are skipped, then `should_process_file`
+    /// decides. A path whose metadata cannot be read is an error, whatever
+    /// the reason; a walk entry is never "missing".
+    fn consider_walked(&self, path: &Path, files: &mut Vec<PathBuf>, errors: &mut usize) {
         if self.fs.is_dir(path) {
             return;
         }
@@ -136,13 +156,81 @@ impl<F: FileSystem> FileWalker<F> {
             return;
         }
 
-        // A tracked file deleted from the work tree is still in the index;
-        // the walk would never have seen it, so it is neither file nor error.
-        if !self.fs.exists(path) {
-            debug!("Skipping path missing from the work tree: {}", path.display());
+        self.push_if_eligible(path, files, errors);
+    }
+
+    /// The per-path filter for a tracked file git's rules hid. `git` lists
+    /// index paths, not what is on disk, so before the walk's filters:
+    ///
+    /// - a path through a symlink anywhere below `root` is skipped: v0.2.0
+    ///   never follows a symlink, so the fixer must not write through one
+    /// - a path missing from the work tree (`NotFound` on any component) is
+    ///   skipped: a deleted tracked file was never part of the walk
+    /// - any other `symlink_metadata` failure is a walk error
+    /// - a path already collected is skipped (an unmerged index lists a path
+    ///   once per stage, and nested repos can overlap the root's)
+    fn consider_tracked(
+        &self,
+        root: &Path,
+        path: &Path,
+        seen: &mut HashSet<PathBuf>,
+        files: &mut Vec<PathBuf>,
+        errors: &mut usize,
+    ) {
+        let Ok(below_root) = path.strip_prefix(root) else {
+            warn!(
+                "Tracked path outside the walk root {}: {}",
+                root.display(),
+                path.display()
+            );
+            *errors += 1;
+            return;
+        };
+
+        let mut current = root.to_path_buf();
+        let mut leaf = None;
+        for component in below_root.components() {
+            current.push(component);
+            match self.fs.symlink_metadata(&current) {
+                Ok(meta) if meta.is_symlink => {
+                    debug!(
+                        "Skipping tracked path through a symlink ({}): {}",
+                        current.display(),
+                        path.display()
+                    );
+                    return;
+                }
+                Ok(meta) => leaf = Some(meta),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    debug!("Skipping tracked path missing from the work tree: {}", path.display());
+                    return;
+                }
+                Err(e) => {
+                    warn!(
+                        "Could not read {} for tracked path {}: {}",
+                        current.display(),
+                        path.display(),
+                        e
+                    );
+                    *errors += 1;
+                    return;
+                }
+            }
+        }
+
+        if leaf.is_none_or(|meta| meta.is_dir) {
             return;
         }
 
+        if !seen.insert(path.to_path_buf()) {
+            return;
+        }
+
+        debug!("Adding back tracked file git's rules ignore: {}", path.display());
+        self.push_if_eligible(path, files, errors);
+    }
+
+    fn push_if_eligible(&self, path: &Path, files: &mut Vec<PathBuf>, errors: &mut usize) {
         match self.should_process_file(path) {
             Some(true) => {
                 debug!("Adding file for processing: {}", path.display());
@@ -224,6 +312,16 @@ impl<F: FileSystem> FileWalker<F> {
     }
 }
 
+/// `path` as the caller spelled the root: the `./-` rewrite that keeps
+/// `ignore` off stdin is stripped back to `-/...`.
+fn caller_spelling(dash_root: bool, path: &Path) -> PathBuf {
+    if dash_root {
+        path.strip_prefix(".").unwrap_or(path).to_path_buf()
+    } else {
+        path.to_path_buf()
+    }
+}
+
 /// Whether `path` or any ancestor matches an `exclude-paths` glob. A free
 /// function because `WalkBuilder::filter_entry` needs a `'static` closure,
 /// which cannot borrow the walker.
@@ -278,7 +376,17 @@ fn tracked_ignored(root: &Path) -> Result<Option<Vec<PathBuf>>> {
     let output = Command::new("git")
         .arg("-C")
         .arg(root)
-        .args(["ls-files", "-z", "-c", "-i", "--exclude-standard", "--", "."])
+        // `--deduplicate`: an unmerged path is listed once per index stage.
+        .args([
+            "ls-files",
+            "-z",
+            "-c",
+            "-i",
+            "--deduplicate",
+            "--exclude-standard",
+            "--",
+            ".",
+        ])
         .output()
         .map_err(|e| eyre!("could not run git in {}: {}", root.display(), e))?;
     if !output.status.success() {
@@ -351,6 +459,55 @@ mod tests {
         fn exists(&self, path: &Path) -> bool {
             RealFs.exists(path)
         }
+        fn symlink_metadata(&self, path: &Path) -> std::io::Result<crate::ports::fs::FsMetadata> {
+            RealFs.symlink_metadata(path)
+        }
+    }
+
+    /// RealFs, except every path reads as gone: `exists()` is false and
+    /// `metadata()` fails, which is what a permission error looks like
+    /// through `Path::exists`.
+    struct GoneFs;
+
+    impl FileSystem for GoneFs {
+        fn read(&self, path: &Path) -> Result<Vec<u8>> {
+            RealFs.read(path)
+        }
+        fn write(&self, path: &Path, content: &[u8]) -> Result<()> {
+            RealFs.write(path, content)
+        }
+        fn metadata(&self, path: &Path) -> Result<crate::ports::fs::FsMetadata> {
+            Err(eyre::eyre!("permission denied: {}", path.display()))
+        }
+        fn is_dir(&self, path: &Path) -> bool {
+            RealFs.is_dir(path)
+        }
+        fn is_file(&self, path: &Path) -> bool {
+            RealFs.is_file(path)
+        }
+        fn is_symlink(&self, path: &Path) -> bool {
+            RealFs.is_symlink(path)
+        }
+        fn exists(&self, _path: &Path) -> bool {
+            false
+        }
+        fn symlink_metadata(&self, path: &Path) -> std::io::Result<crate::ports::fs::FsMetadata> {
+            RealFs.symlink_metadata(path)
+        }
+    }
+
+    #[test]
+    fn unreadable_walk_entry_counts_an_error_even_when_exists_is_false() {
+        let temp_dir = TempDir::new().unwrap();
+        fs::write(temp_dir.path().join("a.txt"), "content").unwrap();
+
+        let walker = FileWalker::new(create_test_config(), Arc::new(GoneFs));
+        let (files, errors) = walker.collect_files_counted(temp_dir.path(), true).unwrap();
+        assert!(files.is_empty());
+        assert_eq!(
+            errors, 1,
+            "a walk entry whose metadata fails is an error, never a missing file"
+        );
     }
 
     #[test]
@@ -639,5 +796,151 @@ mod tests {
         let (names, errors) = walk(&sub, true);
         assert_eq!(names, vec!["keep.txt"]);
         assert_eq!(errors, 0);
+    }
+
+    /// `git` that may fail (a conflicted merge exits non-zero).
+    fn git_may_fail(dir: &Path, args: &[&str]) {
+        let _ = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "-c",
+                "user.name=whitespace-test",
+                "-c",
+                "user.email=test@example.invalid",
+            ])
+            .args(["-c", "init.defaultBranch=main", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .output()
+            .unwrap();
+    }
+
+    /// A repo at `dir` tracking `gen/keep.txt`, with `gen/` then ignored.
+    fn tracked_ignored_repo(dir: &Path) {
+        fs::create_dir_all(dir).unwrap();
+        git(dir, &["init", "-q"]);
+        write(dir, "gen/keep.txt", "content");
+        git(dir, &["add", "gen/keep.txt"]);
+        git(dir, &["commit", "-q", "-m", "track gen/keep.txt"]);
+        write(dir, ".gitignore", "gen/\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tracked_path_through_symlinked_dir_is_skipped() {
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path().join("repo");
+        tracked_ignored_repo(&root);
+        write(temp_dir.path(), "outside/keep.txt", "dirty   \n");
+        fs::remove_dir_all(root.join("gen")).unwrap();
+        std::os::unix::fs::symlink("../outside", root.join("gen")).unwrap();
+
+        let (names, errors) = walk(&root, true);
+        assert_eq!(
+            names,
+            vec![".gitignore"],
+            "the add-back must not follow gen -> ../outside"
+        );
+        assert_eq!(errors, 0);
+    }
+
+    #[test]
+    fn deleted_tracked_ignored_file_is_skipped_not_counted() {
+        let repo = git_repo();
+        let root = repo.path();
+        tracked_ignored_repo(root);
+        fs::remove_file(root.join("gen/keep.txt")).unwrap();
+
+        let (names, errors) = walk(root, true);
+        assert_eq!(names, vec![".gitignore"]);
+        assert_eq!(
+            errors, 0,
+            "a tracked file deleted from the work tree is not a walk error"
+        );
+    }
+
+    #[test]
+    fn nested_repo_under_non_git_parent_adds_back_its_tracked_files() {
+        let temp_dir = TempDir::new().unwrap();
+        let parent = temp_dir.path();
+        assert_no_git_ancestor(parent);
+        tracked_ignored_repo(&parent.join("child"));
+        write(&parent.join("child"), "gen/untracked.txt", "content");
+
+        let (names, errors) = walk(parent, true);
+        assert_eq!(names, vec!["child/.gitignore", "child/gen/keep.txt"]);
+        assert_eq!(errors, 0);
+    }
+
+    #[test]
+    fn nested_repo_inside_repo_adds_back_its_tracked_files() {
+        let repo = git_repo();
+        let outer = repo.path();
+        write(outer, "top.txt", "content");
+        git(outer, &["add", "top.txt"]);
+        git(outer, &["commit", "-q", "-m", "top"]);
+        tracked_ignored_repo(&outer.join("inner"));
+
+        let (names, errors) = walk(outer, true);
+        assert_eq!(names, vec!["inner/.gitignore", "inner/gen/keep.txt", "top.txt"]);
+        assert_eq!(errors, 0);
+    }
+
+    #[test]
+    fn unmerged_tracked_ignored_file_is_listed_once() {
+        let repo = git_repo();
+        let root = repo.path();
+        write(root, "gen.txt", "a\n");
+        git(root, &["add", "gen.txt"]);
+        git(root, &["commit", "-q", "-m", "base"]);
+        git(root, &["checkout", "-q", "-b", "other"]);
+        write(root, "gen.txt", "b\n");
+        git(root, &["commit", "-q", "-a", "-m", "other"]);
+        git(root, &["checkout", "-q", "main"]);
+        write(root, "gen.txt", "c\n");
+        git(root, &["commit", "-q", "-a", "-m", "main"]);
+        git_may_fail(root, &["merge", "-q", "other"]);
+        let stages = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["ls-files", "-s", "--", "gen.txt"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&stages.stdout).lines().count(),
+            3,
+            "the fixture needs an unmerged gen.txt (three index stages)"
+        );
+        write(root, ".gitignore", "gen.txt\n");
+
+        let (names, errors) = walk(root, true);
+        assert_eq!(names, vec![".gitignore", "gen.txt"]);
+        assert_eq!(errors, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_tracked_ignored_file_counts_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = git_repo();
+        let root = repo.path();
+        tracked_ignored_repo(root);
+        let gen_dir = root.join("gen");
+        fs::set_permissions(&gen_dir, fs::Permissions::from_mode(0o400)).unwrap();
+        if fs::symlink_metadata(gen_dir.join("keep.txt")).is_ok() {
+            fs::set_permissions(&gen_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            eprintln!("skipped: running as root, so mode 0400 does not stop the lstat this test needs to fail");
+            return;
+        }
+
+        let (names, errors) = walk(root, true);
+        fs::set_permissions(&gen_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(names, vec![".gitignore"]);
+        assert_eq!(
+            errors, 1,
+            "only NotFound means missing; a permission error is a walk error"
+        );
     }
 }

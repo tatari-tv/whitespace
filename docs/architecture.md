@@ -216,28 +216,38 @@ processing:
 **Key Components**:
 - Use the `ignore` crate (`WalkBuilder`) for directory traversal
 - Skip what git ignores (`.gitignore`, `.git/info/exclude`, the global excludes file) by default; `--no-gitignore` restores the plain walk
-- Add back tracked files that git's ignore rules would hide (`git ls-files -c -i`), so a lint gate never drops a tracked file
+- Add back tracked files that git's ignore rules would hide (`git ls-files -c -i --deduplicate`), so a lint gate never drops a tracked file. The add-back runs for the root's repo and for every nested repo (a directory holding a `.git` dir or file: a child checkout or a submodule) the walk crosses into
+- An added-back path is skipped if it or any directory between the root and it is a symlink (the fixer never writes through one), and skipped if missing from the work tree (`NotFound`); any other read error counts as a walk error
 - Apply `exclude-paths` / `exclude-files` filtering after git's rules
 - Fail closed: an unparseable ignore file or a failed `git ls-files` counts as a walk error
 - Collect files into processing queue
 - Handle symlinks and permissions gracefully
 
 ```rust
-pub struct FileWalker {
+pub struct FileWalker<F: FileSystem> {
     config: Arc<Config>,
+    fs: Arc<F>,
+    gitignore: bool,
 }
 
-impl FileWalker {
-    pub fn new(config: Arc<Config>) -> Self { /* ... */ }
+impl<F: FileSystem> FileWalker<F> {
+    pub fn new(config: Arc<Config>, fs: Arc<F>) -> Self { /* gitignore: true */ }
 
-    pub fn collect_files(&self, root: &Path) -> Result<Vec<PathBuf>> { /* ... */ }
+    pub fn with_gitignore(self, gitignore: bool) -> Self { /* ... */ }
 
-    fn should_process_file(&self, path: &Path) -> bool { /* ... */ }
+    pub fn collect_files(&self, root: &Path, recursive: bool) -> Result<Vec<PathBuf>> { /* ... */ }
 
-    fn is_excluded_path(&self, path: &Path) -> bool { /* ... */ }
+    /// Files plus the count of entries the walk could not read
+    pub fn collect_files_counted(&self, root: &Path, recursive: bool) -> Result<(Vec<PathBuf>, usize)> { /* ... */ }
+
+    fn should_process_file(&self, path: &Path) -> Option<bool> { /* ... */ }
 
     fn is_excluded_file(&self, path: &Path) -> bool { /* ... */ }
 }
+
+// free functions: `filter_entry` needs a 'static closure
+fn is_excluded_path(exclude_paths: &[String], path: &Path) -> bool { /* ... */ }
+fn tracked_ignored(root: &Path) -> Result<Option<Vec<PathBuf>>> { /* ... */ }
 ```
 
 ### 4. File Filter Module (`src/filter.rs`)
