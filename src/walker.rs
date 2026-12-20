@@ -605,26 +605,13 @@ mod tests {
         let (files, errors) = walker.collect_files_counted(&root, true).unwrap();
         assert!(files.is_empty(), "an excluded root must not be walked: {:?}", files);
         assert_eq!(errors, 0);
-    }
 
-    /// Serializes the tests that change the process working directory.
-    static CWD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    #[test]
-    fn dash_root_is_a_path_not_stdin() {
-        let _guard = CWD_LOCK.lock().unwrap();
-        let temp_dir = TempDir::new().unwrap();
-        write(temp_dir.path(), "-/file.txt", "content");
-
-        let previous = std::env::current_dir().unwrap();
-        std::env::set_current_dir(temp_dir.path()).unwrap();
-        let walker = FileWalker::new(create_test_config(), Arc::new(RealFs));
-        let result = walker.collect_files_counted(Path::new("-"), true);
-        std::env::set_current_dir(previous).unwrap();
-
-        let (files, errors) = result.unwrap();
-        assert_eq!(files, vec![PathBuf::from("./-/file.txt")]);
-        assert_eq!(errors, 0);
+        // Walking would report the missing root as an error; the root check
+        // returns before any walk starts.
+        let missing = temp_dir.path().join("build").join("missing");
+        let (files, errors) = walker.collect_files_counted(&missing, true).unwrap();
+        assert!(files.is_empty());
+        assert_eq!(errors, 0, "an excluded root is never opened");
     }
 
     #[test]

@@ -26,7 +26,7 @@ The `whitespace` tool is a high-performance CLI application designed to recursiv
 ```
 ┌─────────────────┐    ┌─────────────────┐    ┌─────────────────┐
 │   CLI Parser    │────│  Configuration  │────│   File Walker   │
-│   (clap)        │    │   (serde_yaml)  │    │   (walkdir)     │
+│   (clap)        │    │   (serde_yaml)  │    │   (ignore)      │
 └─────────────────┘    └─────────────────┘    └─────────────────┘
          │                       │                       │
          │                       │                       │
@@ -214,8 +214,11 @@ processing:
 **Purpose**: Efficiently traverse directory trees and collect files for processing.
 
 **Key Components**:
-- Use `walkdir` crate for directory traversal
-- Apply filtering based on configuration
+- Use the `ignore` crate (`WalkBuilder`) for directory traversal
+- Skip what git ignores (`.gitignore`, `.git/info/exclude`, the global excludes file) by default; `--no-gitignore` restores the plain walk
+- Add back tracked files that git's ignore rules would hide (`git ls-files -c -i`), so a lint gate never drops a tracked file
+- Apply `exclude-paths` / `exclude-files` filtering after git's rules
+- Fail closed: an unparseable ignore file or a failed `git ls-files` counts as a walk error
 - Collect files into processing queue
 - Handle symlinks and permissions gracefully
 
