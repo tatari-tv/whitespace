@@ -100,7 +100,7 @@ pub fn process_directory<F: FileSystem>(
     let file_config = Arc::new(runtime_config.file_config.clone());
 
     // Initialize file walker
-    let walker = FileWalker::new(Arc::clone(&file_config), Arc::clone(&fs));
+    let walker = FileWalker::new(Arc::clone(&file_config), Arc::clone(&fs)).with_gitignore(runtime_config.gitignore);
 
     // Collect files
     let (files, walk_errors) = walker
@@ -144,6 +144,7 @@ pub fn run(runtime_config: &RuntimeConfig) -> Result<usize> {
     info!("Target directories: {:?}", runtime_config.directories);
     info!("Recursive: {}", runtime_config.recursive);
     info!("Dry run: {}", runtime_config.dry_run);
+    info!("Gitignore: {}", runtime_config.gitignore);
     info!("Threads: {}", runtime_config.threads);
 
     let mut total_files_with_changes = 0;
