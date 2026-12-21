@@ -2,7 +2,7 @@
 
 **Author:** Scott Idler
 **Date:** 2026-12-20
-**Status:** In Review
+**Status:** Implemented
 **Review Passes Completed:** 5/5 (panel round 1 folded in)
 
 ## Summary
@@ -41,7 +41,7 @@ Every owned repo's `otto lint` runs bare `whitespace -r`, which rewrites files a
 - Excluded: repos owned by others (`neuraphage` x2, `personal-ai-system`).
 - Excluded: `scottidler/whitespace`, the old copy `tatari-tv/whitespace` replaced (agent, 2026-12-20). Archiving it is separate work.
 - Excluded: 7 archived repos (scottidler/imap-filter-rs, scottidler/imap-filter-rs-v2, scottidler/obsidian-bookmark, scottidler/readtime, tatari-tv/chirp, tatari-tv/claude-pricing, tatari-tv/persona-old), `tatari-tv/okta-cli-old` (404), `Kondo-clean` (local-path remote). `tatari-tv/readtime` is live and in scope.
-- Excluded: version bumps of the 82 repos. Not excluded, and disclosed: a merge to main still runs each repo's main-branch workflows. marquee, persona, sys1 and valet dispatch deploys of unchanged code; some-repo cuts a semver tag. Reviewers of those PRs see this in the PR body.
+- Excluded: version bumps of the 82 repos. Not excluded, and disclosed: a merge to main still runs each repo's main-branch workflows. marquee, persona, sys1 and valet dispatch deploys; some-repo cuts a semver tag. Reviewers of those PRs see this in the PR body. Amended 2026-12-21: marquee, sys1 and some-repo deployed unchanged code. persona and valet did not: their merges carried a `Cargo.lock` bump (`serde_json` 1.0.157 in both, plus `url` 2.5.9 and `form_urlencoded` 1.2.3 in persona), so both deployed binaries were built against new patch versions of direct dependencies.
 - Parked: `scottidler/claude` lint's tar-copy workaround for missing gitignore support. Revisit after this lands.
 
 ## Proposed Solution
@@ -91,7 +91,7 @@ Upstream pins first, then per-repo pins, then the `.otto.yml` flip. Two gx chang
 - gx needs `GX-` titles to find its PRs. The repo rule wants sentence-case titles.
 - Batch A: merged by gx right away; retitle each PR after it merges (history reads right; gx is done with it).
 - Batches B and C: humans review them while open, so retitle at open to `Run whitespace v0.3.0 in CI` / `Make lint fail on trailing whitespace`. From then on gx cannot see them; the ledger and `gh` own them.
-- Ledger: `$T/ledger.tsv`, one row per PR: batch, repo, change-id, PR URL, state, merge sha. Written from `gh pr list --search 'head:GX-ws-'` right after each create. Every "merged" claim in this plan is the ledger reconciled against `gh pr view`, never a gx exit code.
+- Ledger: `$T/ledger.tsv`, one row per PR: batch, repo, change-id, PR URL, state, merge sha. Written from `gh pr list --search 'head:GX-ws-'` right after each create. Every "merged" claim in this plan is the ledger reconciled against `gh pr view`, never a gx exit code. Amended 2026-12-21: the two pin PRs opened by hand (pagerduty-cli, marquee, branch `whitespace-v0-3-0`) do not match `head:GX-ws-`, so their rows were added by hand; GitHub search also lagged on the okta check PRs, which were added the same way.
 
 ### Implementation Plan
 
@@ -147,19 +147,23 @@ Approved by author: gx push and PR open on the 32 tatari-tv repos, left for huma
 - Run AC1-AC4. Delete only this campaign's leftover branches, by ledger row (no `gx review purge`; it has no campaign filter).
 - Record `<NEW_PUBLIC_TAG>`, the base-images digest and the ledger summary here. Then archive `$T` with `rkvr rmrf`.
 - **Success criteria:** AC1-AC4 pass.
+- Recorded (2026-12-21): `<NEW_PUBLIC_TAG>` is `v2.4.3`, an annotated tag on github-actions-public `07e36d5` (tag object `af4675e`). base-images `WHITESPACE_VERSION` is `0.3.0@sha256:3feecae9f5ffdb5d7c3f9d7f699249499022a20d573e2a9168bf97414d9570f9`. Ledger: 149 PRs, all MERGED: 82 check (A 51, B 8, C 23), 66 pin (A 43, B 6, C 17; pagerduty-cli and marquee opened by hand), 1 riki fallback. 0 campaign branches left on any remote. Enforcement limit: `scottidler/lotsa-plots` and `scottidler/slack-dashboard` have no `.github/workflows`, so their `--check` runs only when `otto` runs locally; in slack-dashboard the check lives in the `whitespace` task, not `lint` (which is ruff only).
 
 ## Acceptance Criteria
 
-- [ ] **AC1:** 82 of 82 in-scope repos have `whitespace -r --check` in `.otto.yml` on the default branch, and 0 have a bare `whitespace -r` line.
+- [x] **AC1:** 82 of 82 in-scope repos have `whitespace -r --check` in `.otto.yml` on the default branch, and 0 have a bare `whitespace -r` line.
   - Command: for each Appendix repo, `gh api -H 'Accept: application/vnd.github.raw' repos/<slug>/contents/.otto.yml` (raw file, not the base64 JSON), count `whitespace -r --check` vs `whitespace -r[[:space:]]*$`.
   - Observed on main: (2026-12-20) `gh api repos/<slug>/contents/.otto.yml` per repo, counting `whitespace -r --check`: `AC1 live=84 check=0 bare=84 other=0` over 84 measured, which includes `scottidler/whitespace`; the 83 in scope: check=0, bare=83. Phase 2 found `python-some-package` and `python-tatari-some-package` are one repo (rename), counted twice: 82 distinct.
-- [ ] **AC2:** every pin reads v0.3.0: public `rust-ci`/`mutants` default, private `rust-ci` default, base-images `WHITESPACE_VERSION`, marquee `url` and `sha256`, riki fallback tag, `tatari-tv/whitespace` CI.
+  - Observed after rollout: (2026-12-21) raw `.otto.yml` on each default branch: 82 of 82 have `whitespace -r --check`, 0 have a bare `whitespace -r` line.
+- [x] **AC2:** every pin reads v0.3.0: public `rust-ci`/`mutants` default, private `rust-ci` default, base-images `WHITESPACE_VERSION`, marquee `url` and `sha256`, riki fallback tag, `tatari-tv/whitespace` CI.
   - Observed on main: (2026-12-20) public rust-ci `"v0.1.6"`, public mutants `"v0.1.6"`, private rust-ci `"v0.1.6"`, base-images `0.1.6`, marquee `v0.1.6` with sha256 `161f0524…`, riki `v0.1.2`.
-- [ ] **AC3:** 0 in-scope repos call public `rust-ci.yml`/`mutants.yml` at a tag below `<NEW_PUBLIC_TAG>`.
+  - Observed after rollout: (2026-12-21) public rust-ci@v2.4.3:43 `default: "v0.3.0"`, public mutants@v2.4.3:71 `default: "v0.3.0"`, private rust-ci@v5:45 `default: "v0.3.0"`, base-images rust and python `0.3.0@sha256:3feecae9…`, marquee `whitespace-v0.3.0-linux-amd64.tar.gz` with sha256 `99b64567…`, riki `--tag v0.3.0`, `tatari-tv/whitespace` CI `whitespace-version: "v0.3.0"` and `mutants.yml@v2.4.3`.
+- [x] **AC3:** 0 in-scope repos call public `rust-ci.yml`/`mutants.yml` at a tag below `<NEW_PUBLIC_TAG>`.
   - Command: per repo, list `.github/workflows`, grep `github-actions-public/\.github/workflows/(rust-ci|mutants)\.yml@(v2\.[34]\.[0-9]+|v1)\b`.
   - Observed on main: (2026-12-20) 65 repos (43 scottidler, 22 tatari-tv).
-- [ ] **AC4:** every repo with otto in CI has a green default-branch run after its check PR merged.
-  - Cannot run yet: needs Phases 3-4.
+  - Observed after rollout: (2026-12-21) the search extracted the complete ref, `github-actions-public/\.github/workflows/(rust-ci|mutants)\.yml@[^[:space:]"'#]+`, over every workflow file of all 82 repos: 102 calls across 65 repos, every ref exactly `v2.4.3`; 0 other refs, suffixed ones such as `-rc.1` included.
+- [x] **AC4:** every repo with otto in CI has a green default-branch run after its check PR merged.
+  - Observed after rollout: (2026-12-21) `gh run list --commit <merge sha>` per check merge: Batch A 80 runs across 49 repos (2 run no CI), tatari-tv 50 runs across 31 repos, all `completed success`.
 
 ## Resolved Decisions
 
