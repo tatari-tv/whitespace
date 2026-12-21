@@ -161,7 +161,7 @@ Approved by author: gx push and PR open on the 32 tatari-tv repos, left for huma
 - [x] **AC3:** 0 in-scope repos call public `rust-ci.yml`/`mutants.yml` at a tag below `<NEW_PUBLIC_TAG>`.
   - Command: per repo, list `.github/workflows`, grep `github-actions-public/\.github/workflows/(rust-ci|mutants)\.yml@(v2\.[34]\.[0-9]+|v1)\b`.
   - Observed on main: (2026-12-20) 65 repos (43 scottidler, 22 tatari-tv).
-  - Observed after rollout: (2026-12-21) the search matched any ref, `github-actions-public/\.github/workflows/(rust-ci|mutants)\.yml@[A-Za-z0-9.]+`, over every workflow file of all 82 repos: 102 calls across 65 repos, all `@v2.4.3`; 0 other refs.
+  - Observed after rollout: (2026-12-21) the search extracted the complete ref, `github-actions-public/\.github/workflows/(rust-ci|mutants)\.yml@[^[:space:]"'#]+`, over every workflow file of all 82 repos: 102 calls across 65 repos, every ref exactly `v2.4.3`; 0 other refs, suffixed ones such as `-rc.1` included.
 - [x] **AC4:** every repo with otto in CI has a green default-branch run after its check PR merged.
   - Observed after rollout: (2026-12-21) `gh run list --commit <merge sha>` per check merge: Batch A 80 runs across 49 repos (2 run no CI), tatari-tv 50 runs across 31 repos, all `completed success`.
 
