@@ -147,7 +147,7 @@ Approved by author: gx push and PR open on the 32 tatari-tv repos, left for huma
 - Run AC1-AC4. Delete only this campaign's leftover branches, by ledger row (no `gx review purge`; it has no campaign filter).
 - Record `<NEW_PUBLIC_TAG>`, the base-images digest and the ledger summary here. Then archive `$T` with `rkvr rmrf`.
 - **Success criteria:** AC1-AC4 pass.
-- Recorded (2026-12-21): `<NEW_PUBLIC_TAG>` is `v2.4.3`, an annotated tag on github-actions-public `07e36d5` (tag object `af4675e`). base-images `WHITESPACE_VERSION` is `0.3.0@sha256:3feecae9f5ffdb5d7c3f9d7f699249499022a20d573e2a9168bf97414d9570f9`. Ledger: 149 PRs, all MERGED: 82 check (A 51, B 8, C 23), 66 pin (A 43, B 6, C 17; pagerduty-cli and marquee opened by hand), 1 riki fallback. 0 campaign branches left on any remote.
+- Recorded (2026-12-21): `<NEW_PUBLIC_TAG>` is `v2.4.3`, an annotated tag on github-actions-public `07e36d5` (tag object `af4675e`). base-images `WHITESPACE_VERSION` is `0.3.0@sha256:3feecae9f5ffdb5d7c3f9d7f699249499022a20d573e2a9168bf97414d9570f9`. Ledger: 149 PRs, all MERGED: 82 check (A 51, B 8, C 23), 66 pin (A 43, B 6, C 17; pagerduty-cli and marquee opened by hand), 1 riki fallback. 0 campaign branches left on any remote. Enforcement limit: `scottidler/lotsa-plots` and `scottidler/slack-dashboard` have no `.github/workflows`, so their `--check` runs only when `otto` runs locally; in slack-dashboard the check lives in the `whitespace` task, not `lint` (which is ruff only).
 
 ## Acceptance Criteria
 
@@ -161,7 +161,7 @@ Approved by author: gx push and PR open on the 32 tatari-tv repos, left for huma
 - [x] **AC3:** 0 in-scope repos call public `rust-ci.yml`/`mutants.yml` at a tag below `<NEW_PUBLIC_TAG>`.
   - Command: per repo, list `.github/workflows`, grep `github-actions-public/\.github/workflows/(rust-ci|mutants)\.yml@(v2\.[34]\.[0-9]+|v1)\b`.
   - Observed on main: (2026-12-20) 65 repos (43 scottidler, 22 tatari-tv).
-  - Observed after rollout: (2026-12-21) 102 calls across 65 repos, all `@v2.4.3`; 0 below it.
+  - Observed after rollout: (2026-12-21) the search matched any ref, `github-actions-public/\.github/workflows/(rust-ci|mutants)\.yml@[A-Za-z0-9.]+`, over every workflow file of all 82 repos: 102 calls across 65 repos, all `@v2.4.3`; 0 other refs.
 - [x] **AC4:** every repo with otto in CI has a green default-branch run after its check PR merged.
   - Observed after rollout: (2026-12-21) `gh run list --commit <merge sha>` per check merge: Batch A 80 runs across 49 repos (2 run no CI), tatari-tv 50 runs across 31 repos, all `completed success`.
 
