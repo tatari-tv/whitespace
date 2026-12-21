@@ -139,7 +139,7 @@ Approved by author: gx push, PR and --admin merge on the 51 scottidler repos (20
 **Model:** sonnet
 Approved by author: gx push and PR open on the 32 tatari-tv repos, left for human review (2026-12-20)
 - On the author's yes: `GX-ws-pin-b` (6), `GX-ws-pin-c` (17) with `--pr`; ledger rows; retitle; hand to human review. No `--admin`, no `gx review approve`.
-- After a repo's pin PR merged with green CI: its `GX-ws-check-*` PR the same way.
+- After a repo's pin PR merged with green CI (or for a repo that needs no pin): its `GX-ws-check-*` PR the same way.
 - **Success criteria:** ledger shows 31 check PRs opened with a sentence-case title and a `Release: none` line; after merges, AC1 counts 82.
 
 #### Phase 5: Verify and clean up
@@ -151,7 +151,7 @@ Approved by author: gx push and PR open on the 32 tatari-tv repos, left for huma
 ## Acceptance Criteria
 
 - [ ] **AC1:** 82 of 82 in-scope repos have `whitespace -r --check` in `.otto.yml` on the default branch, and 0 have a bare `whitespace -r` line.
-  - Command: for each Appendix repo, `gh api repos/<slug>/contents/.otto.yml`, count `whitespace -r --check` vs `whitespace -r[[:space:]]*$`.
+  - Command: for each Appendix repo, `gh api -H 'Accept: application/vnd.github.raw' repos/<slug>/contents/.otto.yml` (raw file, not the base64 JSON), count `whitespace -r --check` vs `whitespace -r[[:space:]]*$`.
   - Observed on main: (2026-12-20) `gh api repos/<slug>/contents/.otto.yml` per repo, counting `whitespace -r --check`: `AC1 live=84 check=0 bare=84 other=0` over 84 measured, which includes `scottidler/whitespace`; the 83 in scope: check=0, bare=83. Phase 2 found `python-some-package` and `python-tatari-some-package` are one repo (rename), counted twice: 82 distinct.
 - [ ] **AC2:** every pin reads v0.3.0: public `rust-ci`/`mutants` default, private `rust-ci` default, base-images `WHITESPACE_VERSION`, marquee `url` and `sha256`, riki fallback tag, `tatari-tv/whitespace` CI.
   - Observed on main: (2026-12-20) public rust-ci `"v0.1.6"`, public mutants `"v0.1.6"`, private rust-ci `"v0.1.6"`, base-images `0.1.6`, marquee `v0.1.6` with sha256 `161f0524…`, riki `v0.1.2`.
