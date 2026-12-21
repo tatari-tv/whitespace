@@ -22,4 +22,4 @@ jobs:
     uses: tatari-tv/github-actions-public/.github/workflows/rust-ci.yml@v2.4.2
     with:
       rust-version: "1.100.1"
-      whitespace-version: "v0.2.0"
+      whitespace-version: "v0.3.0"
